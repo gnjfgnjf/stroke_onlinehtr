@@ -151,5 +151,24 @@ configs/local/default.yaml
 /models/
 .env
 
+# KenLM - only keep lm_corpus binaries
+kenlm/
+!kenlm/lm_corpus/
+!kenlm/lm_corpus/*.binary
+!kenlm/lm_corpus/*.arpa
+
+# Log files
+*.log
+log.txt
+
 # Aim logging
 .aim
+
+# Mac
+.DS_Store
+
+# Project specific large files
+*.ckpt
+*.pth
+*.pt
+*.safetensors

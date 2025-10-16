@@ -10,68 +10,128 @@ from torchmetrics.functional.text import word_error_rate
 from torchmetrics.functional.text import char_error_rate
 from lightning.pytorch.loggers.tensorboard import TensorBoardLogger
 
-from src.utils.decoders import GreedyCTCDecoder
+from src.utils.decoders import GreedyCTCDecoder, MixedBeamCTCDecoder
 from src.utils.io import store_alphabet
 from src.data.tokenisers import AlphabetMapper
 
+### arc_margin / center_loss 추가 ###
+from torch import nn
+import torch.nn.functional as F
+import math
+
+class ArcMarginProduct(nn.Module):
+    def __init__(self, in_features, out_features, s=30.0, m=0.25, easy_margin=False):
+        super().__init__()
+        self.in_features = in_features
+        self.out_features = out_features
+        self.s = s
+        self.m = m
+        self.weight = nn.Parameter(torch.FloatTensor(out_features, in_features))
+        nn.init.xavier_uniform_(self.weight)
+        self.easy_margin = easy_margin
+        self.cos_m = math.cos(m)
+        self.sin_m = math.sin(m)
+        self.th = math.cos(math.pi - m)
+        self.mm = math.sin(math.pi - m) * m
+
+    def forward(self, x, label):
+        # x: (B, D), label: (B,) in [0..C-1]
+        x_norm = F.normalize(x, dim=1)
+        W_norm = F.normalize(self.weight, dim=1)
+        cosine = F.linear(x_norm, W_norm)                       # (B, C)
+        sine = torch.sqrt(torch.clamp(1.0 - cosine**2, min=0.0))
+        phi = cosine * self.cos_m - sine * self.sin_m           # cos(θ + m)
+
+        if self.easy_margin:
+            phi = torch.where(cosine > 0, phi, cosine)
+        else:
+            phi = torch.where(cosine > self.th, phi, cosine - self.mm)
+
+        one_hot = torch.zeros_like(cosine)
+        one_hot.scatter_(1, label.view(-1, 1), 1.0)
+        logits = (one_hot * phi) + ((1.0 - one_hot) * cosine)
+        logits *= self.s
+        return logits
+
+class CenterLoss(nn.Module):
+    def __init__(self, num_classes, feat_dim):
+        super().__init__()
+        self.centers = nn.Parameter(torch.randn(num_classes, feat_dim))
+
+    def forward(self, features, labels):
+        # features: (B, D), labels: (B,)
+        centers_batch = self.centers.index_select(0, labels)    # (B, D)
+        loss = ((features - centers_batch) ** 2).sum(dim=1).mean()
+        return loss
+
+
+#######################################################
+
 
 class LitModule1(LightningModule):
-    """Attempt 1 of neural network described in [Carbune2020] paper.
-
-    The description in [Carbune2020] is not clear w.r.t. the last layer,
-    hence this is my first interpretation of the network that they use.
-    """
-
     def __init__(
         self,
         nodes_per_layer: int,
         number_of_layers: int,
         dropout: float,
-        decoder,
+        decoder: str, 
         optimizer: torch.optim.Optimizer,
         scheduler: torch.optim.lr_scheduler,
         alphabet: list[str],
-        number_of_channels:int,
+        number_of_channels: int,
+
+        # --- 추가 ---
+        use_arc_margin: bool = False,
+        arc_s: float = 30.0,
+        arc_m: float = 0.25,
+        arc_easy_margin: bool = False,
+        arc_loss_weight: float = 0.02,
+
+        use_center_loss: bool = True,
+        center_loss_weight: float = 1e-3,
+
+        beam_size: int = 16,
+        lm_char_path: str | None = None,
+        lm_word_path: str | None = None,
+        alpha_char: float = 0.6,
+        gamma_word: float = 0.4,
+        delta_cls: float  = 0.2,
+
     ) -> None:
-        """Initialize a `LitModule1` module.
-
-        :param nodes_per_layer: The dimension of the hidden state in the stack of LSTM cells.
-        :param number_of_layers: The number of LSTM layers.
-        :param dropout: Dropout value to use in stack of LSTM cells.
-        :param decoder: CTC decoder for decoding log probabilities to characters.
-        :param optimizer: The optimizer for training.
-        :param scheduler: The learning rate scheduler.
-        :param alphabet: The alphabet of tokens to use.
-        :param number_of_channels: The number of input channels per time step in the time series.
-        """
         super().__init__()
-
-        # this line allows to access init params with 'self.hparams' attribute
-        # also ensures init params will be stored in ckpt
         self.save_hyperparameters(logger=False)
 
         self.alphabet = list(alphabet)
         self.alphabet_mapper = AlphabetMapper(self.alphabet)
+        if decoder == "mixed_beam":
+            self.decoder = MixedBeamCTCDecoder(
+                alphabet_mapper=self.alphabet_mapper,
+                beam_size=beam_size,
+                blank_index=0,
+                lm_char_path=lm_char_path,
+                lm_word_path=lm_word_path,
+                alpha_char=alpha_char,
+                gamma_word=gamma_word,
+                delta_cls=delta_cls,
+                class_bonus={
+                    "DIGIT": 0.20,
+                    "LATIN": 0.15,
+                    "HANGUL": 0.15,
+                    "SPACE": 0.05,
+                    "PUNCT": 0.02,
+                },
+            )
+            print(f"[MixedBeamCTCDecoder] char_lm={'ON' if getattr(self.decoder, 'char_lm', None) else 'OFF'}, "
+                f"word_lm={'ON' if getattr(self.decoder, 'word_lm', None) else 'OFF'}")
 
-        # loss function
-        self.criterion = torch.nn.CTCLoss(blank=0, reduction='mean')
 
-        # ==============
-        # Network layers
-        # ==============
+        else:
+            self.decoder = GreedyCTCDecoder()
 
-        # I would have loved to set up this module in `setup` but I was not able to
-        # load checkpoints then, see e.g. https://github.com/Lightning-AI/pytorch-lightning/issues/5410
+        self.criterion = torch.nn.CTCLoss(blank=0, reduction='mean', zero_infinity=True)
+        self.log_softmax = nn.LogSoftmax(dim=2)
 
-        # Output layer to be fed into CTC loss; the output must be log probabilities
-        # according to https://pytorch.org/docs/stable/generated/torch.nn.CTCLoss.html
-        # with shape (T, N, C) where C is the number of classes (= here alphabet letters)
-        # N is the batch size and T is the sequence length
-        self.log_softmax = nn.LogSoftmax(dim=2) # See this documentation:
-                                                # https://pytorch.org/docs/stable/generated/torch.nn.LogSoftmax.html#torch.nn.LogSoftmax
-
-        # Documentation: https://pytorch.org/docs/stable/generated/torch.nn.LSTM.html
-        self.lstm_stack = torch.nn.LSTM(
+        self.lstm_stack = nn.LSTM(
             input_size=number_of_channels,
             hidden_size=nodes_per_layer,
             num_layers=number_of_layers,
@@ -82,121 +142,157 @@ class LitModule1(LightningModule):
             proj_size=0,
         )
 
-        # Documentation: https://pytorch.org/docs/stable/generated/torch.nn.Linear.html
-        self.linear = torch.nn.Linear(
-            in_features=2 * nodes_per_layer, # 2 b/c bidirectional=True
-            out_features=len(self.alphabet) + 1, # +1 for blank
+        self.linear = nn.Linear(
+            in_features=2 * nodes_per_layer,
+            out_features=len(self.alphabet) + 1,
             bias=True,
         )
 
-        self.hp_metric = MinMetric() # Set min(val_loss) as hp_metric
+        # --- 추가: 보조 헤드 ---
+        self.feature_dim = 2 * nodes_per_layer
+        self.num_classes = len(self.alphabet)
+
+        self.use_arc_margin = use_arc_margin
+        self.arc_loss_weight = arc_loss_weight
+        self.arc_margin = ArcMarginProduct(
+            in_features=self.feature_dim,
+            out_features=self.num_classes,
+            s=arc_s,
+            m=arc_m,
+            easy_margin=arc_easy_margin,
+        ) if use_arc_margin else None
+
+        self.use_center_loss = use_center_loss
+        self.center_loss_weight = center_loss_weight
+        self.center_criterion = CenterLoss(self.num_classes, self.feature_dim) if use_center_loss else None
+
+        self.hp_metric = MinMetric()
+
+    def _encode(self, x: torch.Tensor) -> torch.Tensor:
+        feat, _ = self.lstm_stack(x)  # (T, B, 2H)
+        return feat
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """Perform a forward pass through the model.
+        feat = self._encode(x)               # (T, B, D)
+        logits = self.linear(feat)           # (T, B, C+1)
+        return self.log_softmax(logits)      # for CTC
 
-        :param x: The input tensor.
-        :return: A tensor of predictions that is compatible with CTC loss.
-                 Shape: `[sequence length, batch size, len(self.alphabet) + 1]`.
-        """
-        result, (h_n, c_n) = self.lstm_stack(x)
-        result = self.linear(result)
-        result = self.log_softmax(result)
-        return result
+    @staticmethod
+    def _mean_pool_time(feat: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
+        # feat: (T, B, D), lengths: (B,)
+        B = feat.shape[1]
+        out = []
+        for i in range(B):
+            L = int(lengths[i].item())
+            out.append(feat[:L, i, :].mean(dim=0))
+        return torch.stack(out, dim=0)  # (B, D)
 
-    def model_step(
-        self, batch: Tuple[torch.Tensor, torch.Tensor]
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Perform a single model step on a batch of data.
 
-        :param batch: A batch of data (a tuple) containing the input tensor of images and target labels.
+    # --- One step (loss compute) ---
+    def model_step(self, batch) -> Tuple[torch.Tensor, Dict]:
+        # 공통 인코딩 1회
+        feat = self._encode(batch['ink'])        # (T, B, D)
+        logits = self.linear(feat)               # (T, B, C+1)
+        log_probs = self.log_softmax(logits)
 
-        :return: A tuple containing (in order):
-            - A tensor of losses.
-            - A tensor of predictions.
-            - A tensor of target labels.
-        """
-        log_softmax = self.forward(batch['ink'])
-        loss = self.criterion(
-            log_softmax,
-            batch['label'],
-            batch['ink_lengths'],
-            batch['label_lengths'],
+        # ctc_loss = self.criterion(
+        #     log_probs,
+        #     batch['label'],
+        #     batch['ink_lengths'],
+        #     batch['label_lengths'],
+        # )
+        ctc_loss = self.criterion(
+            log_probs,
+            batch['label'],                                  # (B, S) padded OK
+            batch['ink_lengths'].to('cpu', dtype=torch.int32),
+            batch['label_lengths'].to('cpu', dtype=torch.int32),
         )
+        total_loss = ctc_loss
 
-        metrics = {
-        }
+        metrics: Dict[str, float] = {"ctc_loss": float(ctc_loss.detach().cpu())}
 
-        return loss, metrics
+        # ArcFace / CenterLoss (단일 글자 라벨에서만 적용)
+        if (self.use_arc_margin or self.use_center_loss):
+            is_single_char_batch = all((isinstance(s, str) and len(s) == 1) for s in batch['label_str'])
+            if is_single_char_batch:
+                with torch.no_grad():
+                    targets = torch.tensor(
+                        [self.alphabet_mapper.character_to_index(s[0]) - 1 for s in batch['label_str']],
+                        device=log_probs.device, dtype=torch.long
+                    )  # 0..num_classes-1
 
-    def training_step(
-        self, batch: Tuple[torch.Tensor, torch.Tensor], batch_idx: int
-    ) -> torch.Tensor:
-        """Perform a single training step on a batch of data from the training set.
+                emb = self._mean_pool_time(feat, batch['ink_lengths'])  # (B, D)
 
-        :param batch: A batch of data (a tuple) containing the input tensor of images and target
-            labels.
-        :param batch_idx: The index of the current batch.
-        :return: A tensor of losses between model predictions and targets.
-        """
+                if self.use_arc_margin and self.arc_margin is not None:
+                    margin_logits = self.arc_margin(emb, targets)        # (B, C)
+                    arc_ce = F.cross_entropy(margin_logits, targets)
+                    total_loss = total_loss + self.arc_loss_weight * arc_ce
+                    metrics["arc_ce"] = float(arc_ce.detach().cpu())
+
+                if self.use_center_loss and self.center_criterion is not None:
+                    cen = self.center_criterion(emb, targets)
+                    total_loss = total_loss + self.center_loss_weight * cen
+                    metrics["center_loss"] = float(cen.detach().cpu())
+
+        metrics["total_loss"] = float(total_loss.detach().cpu())
+        return total_loss, metrics
+
+
+
+    def training_step(self, batch: Tuple[torch.Tensor, torch.Tensor], batch_idx: int) -> torch.Tensor:
         loss, metrics = self.model_step(batch)
-
         self.batch_size = batch['ink'].shape[1]
 
-        # update and log metrics
+        if batch_idx < 1:
+            with torch.no_grad():
+                logits = self.forward(batch['ink'])  # (T, B, C+1) log-prob
+                preds = self.decoder(logits, self.alphabet_mapper)
+                for i in range(min(3, len(preds))):
+                    pred = preds[i]
+                    gt = batch['label_str'][i]
+                    print(f"[{i}] Pred: {pred} | GT: {gt}")
+
         self.log("train/loss", loss, on_step=False, on_epoch=True, prog_bar=True, batch_size=self.batch_size)
+        # 보조 로그
+        if "arc_ce" in metrics:
+            self.log("train/arc_ce", metrics["arc_ce"], on_step=False, on_epoch=True, batch_size=self.batch_size)
+        if "center_loss" in metrics:
+            self.log("train/center_loss", metrics["center_loss"], on_step=False, on_epoch=True, batch_size=self.batch_size)
+        self.log("train/ctc_loss", metrics["ctc_loss"], on_step=False, on_epoch=True, batch_size=self.batch_size)
 
-        # # TODO: Add text to log like tensorboard - what to save exactly? saving full text is too wasteful every step - every few steps??
-        # for logger in self.loggers:
-        #     if isinstance(logger, TensorBoardLogger):
-        #         tensorboard = logger.experiment
-        #         tensorboard.add_text('test_text', f'this is a test - {self.global_step}', self.global_step)
-
-        # return loss or backpropagation will fail
         return loss
 
+
+
     def validation_step(self, batch: Tuple[torch.Tensor, torch.Tensor], batch_idx: int) -> None:
-        """Perform a single validation step on a batch of data from the validation set.
-
-        :param batch: A batch of data (a tuple) containing the input tensor of images and target
-            labels.
-        :param batch_idx: The index of the current batch.
-        """
         loss, metrics = self.model_step(batch)
-
         self.batch_size = batch['ink'].shape[1]
 
-        # update and log metrics
         self.log("val/loss", loss, on_step=False, on_epoch=True, prog_bar=True, batch_size=self.batch_size)
+        if "arc_ce" in metrics:
+            self.log("val/arc_ce", metrics["arc_ce"], on_step=False, on_epoch=True, batch_size=self.batch_size)
+        if "center_loss" in metrics:
+            self.log("val/center_loss", metrics["center_loss"], on_step=False, on_epoch=True, batch_size=self.batch_size)
+        self.log("val/ctc_loss", metrics["ctc_loss"], on_step=False, on_epoch=True, batch_size=self.batch_size)
 
-        # Log hyperparameter metric as explained here:
-        # https://lightning.ai/docs/pytorch/stable/extensions/logging.html#logging-hyperparameters
         self.hp_metric.update(loss.item())
         self.log("hp_metric", self.hp_metric.compute(), batch_size=self.batch_size)
-        # TODO: CHECK IF THIS WORKS!!! I need it for larger parameter sweep.
+
+
 
     def test_step(self, batch: Tuple[torch.Tensor, torch.Tensor], batch_idx: int) -> None:
-        """Perform a single test step on a batch of data from the test set.
-
-        :param batch: A batch of data (a tuple) containing the input tensor of images and target
-            labels.
-        :param batch_idx: The index of the current batch.
-        """
         loss, metrics = self.model_step(batch)
-
         self.batch_size = batch['ink'].shape[1]
-
-        # update and log metrics
         self.log("test/loss", loss, on_step=False, on_epoch=True, prog_bar=True, batch_size=self.batch_size)
+        if "arc_ce" in metrics:
+            self.log("test/arc_ce", metrics["arc_ce"], on_step=False, on_epoch=True, batch_size=self.batch_size)
+        if "center_loss" in metrics:
+            self.log("test/center_loss", metrics["center_loss"], on_step=False, on_epoch=True, batch_size=self.batch_size)
+        self.log("test/ctc_loss", metrics["ctc_loss"], on_step=False, on_epoch=True, batch_size=self.batch_size)
+
+
 
     def configure_optimizers(self) -> Dict[str, Any]:
-        """Choose what optimizers and learning-rate schedulers to use in your optimization.
-        Normally you'd need one. But in the case of GANs or similar you might have multiple.
-
-        Examples:
-            https://lightning.ai/docs/pytorch/latest/common/lightning_module.html#configure-optimizers
-
-        :return: A dict containing the configured optimizers and learning-rate schedulers to be used for training.
-        """
         optimizer = self.hparams.optimizer(params=self.trainer.model.parameters())
         if self.hparams.scheduler is not None:
             scheduler = self.hparams.scheduler(optimizer=optimizer)
@@ -206,35 +302,18 @@ class LitModule1(LightningModule):
                     "scheduler": scheduler,
                     "monitor": "val/loss",
                     "interval": "epoch",
-                    "frequency": self.trainer.check_val_every_n_epoch, # I.e. every available val epoch
+                    "frequency": self.trainer.check_val_every_n_epoch,
                 },
             }
         return {"optimizer": optimizer}
 
-    def on_fit_start(self):
 
-        # Store data for subsequent inference: alphabet
+
+    def on_fit_start(self):
         dm = self.trainer.datamodule
         store_alphabet(
             outfile=Path(self.trainer.default_root_dir) / 'alphabet.json',
             alphabet=dm.alphabet,
         )
 
-    # def on_fit_end(self):
 
-    #     # Store hparams
-    #     print('finiiiished test')
-
-    #     for logger in self.trainer.loggers:
-    #         logger.log_hyperparams(
-    #             {
-    #                 'p1': 3.0,
-    #                 'p2': 'foo'
-    #                 # TODO: Add all relevant parameters here
-    #             },
-    #             {
-    #                 "hp/metric_1": 0,
-    #                 "hp/metric_2": 0,
-    #                 # TODO: Add best val_loss and CER/WER w/ all specified decoders
-    #             }
-    #         )

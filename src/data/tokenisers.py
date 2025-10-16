@@ -1,9 +1,4 @@
 class AlphabetMapper:
-    """Helper class to map between characters and indices that
-    respects blank character used by CTC loss.
-    
-    The blank is inserted as 0th object in a hard-coded fashion.
-    """
 
     BLANK = '<blank>'
     BLANK_INDEX = 0

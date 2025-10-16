@@ -1,0 +1,79 @@
+:root{
+  --canvas-w: 700px;
+  --canvas-h: 420px;
+}
+*{box-sizing:border-box;}
+html,body{height:100%;}
+body{
+  margin:0;
+  height:100vh;
+  width:100vw;
+  background:#fafafa;
+  font-family:system-ui,-apple-system,Segoe UI,Roboto,"Noto Sans KR",sans-serif;
+  font-size:18px;
+  color:#111;
+  -webkit-text-size-adjust:100%;
+  overflow:hidden;
+}
+.container{
+  display:flex;
+  flex-direction:row;
+  gap:12px;
+  height:100vh;
+  width:100vw;
+  padding:10px;
+}
+.sidebar{
+  width:240px;
+  background:#fff;
+  border:1px solid #e5e7eb;
+  border-radius:12px;
+  padding:12px;
+  box-shadow:0 1px 2px rgba(0,0,0,0.05);
+  overflow:auto;
+}
+.sidebar h3{font-size:20px;margin:0 0 10px 0;}
+.model-btn{
+  display:block;width:100%;padding:10px 12px;margin-bottom:10px;
+  font-size:16px;background:#f3f4f6;border:1px solid #e5e7eb;border-radius:10px;cursor:pointer;
+}
+.model-btn.active{background:#111827;color:#fff;border-color:#111827;}
+.capability{margin-top:8px;padding-top:6px;border-top:1px dashed #e5e7eb;}
+.capability h4{font-size:14px;margin:6px 0;color:#374151;}
+.capability-list{margin:0;padding-left:16px;list-style:disc;color:#4b5563;font-size:13px;line-height:1.5;}
+.capability-list strong{color:#111827;}
+
+.main-content{
+  flex:1;min-width:0;
+  display:flex;flex-direction:column;gap:10px;
+  overflow:auto;
+}
+.result{
+  min-height:40px;padding:8px 12px;background:#fff;border:1px solid #e5e7eb;border-radius:12px;
+  font-size:28px;font-weight:800;color:#111827;letter-spacing:0.3px;box-shadow:0 1px 3px rgba(0,0,0,0.06);
+}
+.notice{margin:0;color:#374151;font-size:14px;}
+
+.drawing-area{
+  display:flex;gap:10px;align-items:flex-start;
+}
+
+/* 정적 크기: 움직임/리사이즈 없음 */
+canvas{
+  display:block;
+  width:var(--canvas-w);
+  height:var(--canvas-h);
+  background:#fff;
+  border:2px solid #000;border-radius:12px;
+  touch-action:none;
+}
+
+.button-group{display:flex;flex-direction:column;gap:8px;}
+.eraser-btn{
+  padding:10px 14px;font-size:16px;border-radius:10px;border:1px solid #ef4444;background:#fee2e2;color:#991b1b;cursor:pointer;height:42px;
+}
+
+@media (max-width: 920px){
+  .sidebar{width:200px;}
+  :root{ --canvas-w: 680px; --canvas-h: 360px; }
+}

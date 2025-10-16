@@ -1,6 +1,19 @@
-_target_: src.data.online_handwriting_datamodule.SimpleOnlineHandwritingDataModule
-data_dir: ${paths.data_dir}/datasets/2024-01-20-xournal_dataset.xoj
-batch_size: 128 # Needs to be divisible by the number of devices (e.g., if in a distributed setup)
-train_val_test_split: [1, 0, 0]
-num_workers: 0
-pin_memory: False
+# _target_: src.data.online_handwriting_datamodule.SimpleOnlineHandwritingDataModule
+# data_dir: ${paths.data_dir}/datasets/2024-01-20-xournal_dataset.xoj
+# batch_size: 128 # Needs to be divisible by the number of devices (e.g., if in a distributed setup)
+# train_val_test_split: [1, 0, 0]
+# num_workers: 0
+# pin_memory: False
+
+_target_: src.data.online_handwriting_datamodule.IAMOnDBDataModule
+
+data_dir: ${paths.data_dir}/datasets/math_500
+batch_size: 64
+train_val_test_split: [14850, 1650, 0]  
+num_workers: 4
+pin_memory: True
+transform: carbune2020_xytn
+limit: -1
+
+# data_format: json
+

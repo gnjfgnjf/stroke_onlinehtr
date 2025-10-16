@@ -5,10 +5,10 @@
 defaults:
   - _self_
   - data: handwriting
-  - model: mnist
+  - model: carbune
   - callbacks: default
-  - logger: null # set logger here or use command line (e.g. `python train.py logger=tensorboard`)
-  - trainer: default
+  - logger: tensorboard # set logger here or use command line (e.g. `python train.py logger=tensorboard`)
+  - trainer: gpu
   - paths: default
   # - extras: default
   - hydra: default

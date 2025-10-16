@@ -1,6 +1,6 @@
 defaults:
   - model_checkpoint
-  - early_stopping
+  # - early_stopping
   - model_summary
   - rich_progress_bar
   - _self_
@@ -8,15 +8,27 @@ defaults:
 model_checkpoint:
   dirpath: ${paths.output_dir}/checkpoints
   filename: "epoch_{epoch:03d}"
-  monitor: "val/acc"
-  mode: "max"
+  monitor: "val/loss"
+  mode: "min"
   save_last: True
   auto_insert_metric_name: False
 
-early_stopping:
-  monitor: "val/acc"
-  patience: 100
-  mode: "max"
+# early_stopping:
+#   monitor: "val/acc"
+#   patience: 100
+#   mode: "max"
 
 model_summary:
   max_depth: -1
+
+callbacks:
+  embedding_plotter_lite:
+    _target_: src.utils.callbacks.ClassEmbeddingPlotterLite
+    layer_name: "linear"
+    capture_input: true
+    save_dir: ${paths.output_dir}/embeddings
+    reducer: pca
+    every_n_epochs: 1
+    max_samples: 1175000
+    log_silhouette: false
+    verbose: true        

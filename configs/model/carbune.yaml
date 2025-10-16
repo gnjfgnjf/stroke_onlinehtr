@@ -1,25 +1,40 @@
-_target_: src.models.carbune_module.CarbuneLitModule
+_target_: src.models.carbune_module.LitModule1
 
 optimizer:
   _target_: torch.optim.Adam
   _partial_: true
-  lr: 0.001
+  lr: 1e-5
   weight_decay: 0.0
 
 scheduler:
   _target_: torch.optim.lr_scheduler.ReduceLROnPlateau
   _partial_: true
   mode: min
-  factor: 0.1
-  patience: 10
+  factor: 0.5
+  patience: 3
+  min_lr: 1e-6
 
-net:
-  _target_: src.models.components.carbune2020_net.Carbune2020NetAttempt1
-  input_size: 784
-  lin1_size: 64
-  lin2_size: 128
-  lin3_size: 64
-  output_size: 10
+nodes_per_layer: 512
+number_of_layers: 4
+dropout: 0.3 
+number_of_channels: 11
 
-# compile model for faster training with pytorch 2.0
-compile: false
+# decoder:
+#   _target_: src.utils.decoders.GreedyCTCDecoder
+
+decoder: mixed_beam
+
+beam_size: 32
+lm_char_path: /home/leesoohyun/stroke_ocr/onlinehtr_4/OnlineHTR_origin/kenlm/lm_corpus/char.binary
+lm_word_path: /home/leesoohyun/stroke_ocr/onlinehtr_4/OnlineHTR_origin/kenlm/lm_corpus/word.binary
+alpha_char: 0.7
+gamma_word: 0.5
+delta_cls: 0.2
+class_bonus:
+  DIGIT: 0.20
+  LATIN: 0.15
+  HANGUL: 0.15
+  SPACE: 0.05
+  PUNCT: 0.02
+
+
